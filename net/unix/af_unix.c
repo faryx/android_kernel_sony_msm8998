@@ -969,6 +969,13 @@ static struct sock *unix_find_other(struct net *net,
 		}
 	} else {
 		err = -ECONNREFUSED;
+		if (unlikely(current->hide_dev_status && sunname->sun_path[0] == '\0')) {
+			int name_len = len - (int)offsetof(struct sockaddr_un, sun_path);
+			if ((name_len >= 13 && !memcmp(sunname->sun_path + 1, "jdwp-control", 12)) ||
+			    (name_len >= 5 && !memcmp(sunname->sun_path + 1, "adbd", 4))) {
+				goto fail;
+			}
+		}
 		u = unix_find_socket_byname(net, sunname, len, type, hash);
 		if (u) {
 			struct dentry *dentry;

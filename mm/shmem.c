@@ -49,6 +49,7 @@ static struct vfsmount *shm_mnt;
 #include <linux/mman.h>
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/backing-dev.h>
 #include <linux/shmem_fs.h>
 #include <linux/writeback.h>
@@ -1404,9 +1405,307 @@ out_nomem:
 	return retval;
 }
 
+
+/* Per-process sanitized /dev/__properties__ shadow pages for HIDE_DEVELOPER_STATUS */
+#define HIDE_DEV_PROP_MAX_PAGES 32
+#define HIDE_DEV_PROP_AREA_MAGIC 0x504f5250U
+#define HIDE_DEV_PROP_LONG_FLAG  (1U << 16)
+#define HIDE_DEV_PROP_VALUE_MAX  92
+
+struct kprop_area_hdr {
+	u32 bytes_used;
+	u32 serial;
+	u32 magic;
+	u32 version;
+	u32 reserved[28];
+	u8  data[];
+};
+
+struct kprop_bt {
+	u32 namelen;
+	u32 prop;
+	u32 left;
+	u32 right;
+	u32 children;
+	char name[];
+};
+
+struct kprop_info {
+	u32 serial;
+	char value[HIDE_DEV_PROP_VALUE_MAX];
+	char name[];
+};
+
+struct hide_dev_prop_shadow {
+	const char *name;
+	struct mutex lock;
+	bool initialized;
+	u8 *buf;
+	struct page *pages[HIDE_DEV_PROP_MAX_PAGES];
+	unsigned int nr_pages;
+};
+
+static struct hide_dev_prop_shadow hide_dev_prop_slots[] = {
+	{ .name = "u:object_r:system_prop:s0",              .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[0].lock) },
+	{ .name = "u:object_r:usb_control_prop:s0",         .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[1].lock) },
+	{ .name = "u:object_r:init_service_status_prop:s0", .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[2].lock) },
+	{ .name = "u:object_r:ffs_control_prop:s0",         .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[3].lock) },
+	{ .name = "u:object_r:adbd_prop:s0",                .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[4].lock) },
+	{ .name = "u:object_r:adbd_config_prop:s0",         .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[5].lock) },
+	{ .name = "u:object_r:shell_prop:s0",               .lock = __MUTEX_INITIALIZER(hide_dev_prop_slots[6].lock) },
+};
+
+static struct hide_dev_prop_shadow *hide_dev_find_prop_shadow(struct file *file)
+{
+	struct dentry *dentry, *parent;
+	size_t i;
+
+	if (!file)
+		return NULL;
+	dentry = file->f_path.dentry;
+	if (!dentry)
+		return NULL;
+	parent = dentry->d_parent;
+	if (!parent || parent->d_name.len != 14 ||
+	    memcmp(parent->d_name.name, "__properties__", 14) != 0)
+		return NULL;
+
+	for (i = 0; i < ARRAY_SIZE(hide_dev_prop_slots); i++) {
+		if (!strcmp(dentry->d_name.name, hide_dev_prop_slots[i].name))
+			return &hide_dev_prop_slots[i];
+	}
+	return NULL;
+}
+
+static bool hide_dev_sanitize_prop_val(const char *name, const char *orig,
+				       char *out, size_t out_sz)
+{
+	if (!strcmp(name, "init.svc.adbd")) {
+		if (!orig[0])
+			return false;
+		strlcpy(out, "stopped", out_sz);
+		return true;
+	}
+	if (!strcmp(name, "init.svc_debug_pid.adbd") ||
+	    !strcmp(name, "service.adb.tcp.port") ||
+	    !strcmp(name, "service.adb.tls.port")) {
+		if (!orig[0])
+			return false;
+		out[0] = '\0';
+		return true;
+	}
+	if (!strcmp(name, "service.adb.root")) {
+		if (!orig[0])
+			return false;
+		strlcpy(out, "0", out_sz);
+		return true;
+	}
+	if (!strcmp(name, "sys.usb.ffs.ready")) {
+		if (strcmp(orig, "1") != 0)
+			return false;
+		strlcpy(out, "0", out_sz);
+		return true;
+	}
+	if (!strcmp(name, "persist.sys.usb.config") ||
+	    !strcmp(name, "sys.usb.config") ||
+	    !strcmp(name, "sys.usb.state")) {
+		char tmp[HIDE_DEV_PROP_VALUE_MAX];
+		const char *p = orig;
+		bool first = true;
+
+		if (!strstr(orig, "adb"))
+			return false;
+		tmp[0] = '\0';
+		while (*p) {
+			const char *comma = strchr(p, ',');
+			size_t len = comma ? (size_t)(comma - p) : strlen(p);
+
+			if (!(len == 3 && !memcmp(p, "adb", 3)) && len > 0) {
+				size_t cur;
+				if (!first)
+					strlcat(tmp, ",", sizeof(tmp));
+				cur = strlen(tmp);
+				if (cur + len < sizeof(tmp)) {
+					memcpy(tmp + cur, p, len);
+					tmp[cur + len] = '\0';
+				}
+				first = false;
+			}
+			if (!comma)
+				break;
+			p = comma + 1;
+		}
+		strlcpy(out, tmp[0] ? tmp : "mtp", out_sz);
+		return true;
+	}
+	return false;
+}
+
+static void hide_dev_sanitize_prop_area(u8 *buf, size_t total_size)
+{
+	struct kprop_area_hdr *pa;
+	u32 data_size, used;
+	u32 stack[128];
+	int sp = 0;
+	int visited = 0;
+
+	if (total_size < sizeof(*pa) + sizeof(struct kprop_bt))
+		return;
+	pa = (struct kprop_area_hdr *)buf;
+	if (pa->magic != HIDE_DEV_PROP_AREA_MAGIC)
+		return;
+
+	data_size = (u32)(total_size - sizeof(*pa));
+	used = pa->bytes_used;
+	if (used > data_size)
+		used = data_size;
+	if (used < sizeof(struct kprop_bt))
+		return;
+
+	stack[sp++] = 0;
+	while (sp > 0 && visited < 4096) {
+		u32 off = stack[--sp];
+		struct kprop_bt *bt;
+
+		visited++;
+		if (off > used - sizeof(struct kprop_bt))
+			continue;
+		bt = (struct kprop_bt *)(pa->data + off);
+
+		if (bt->left && bt->left < used && sp < 128)
+			stack[sp++] = bt->left;
+		if (bt->right && bt->right < used && sp < 128)
+			stack[sp++] = bt->right;
+		if (bt->children && bt->children < used && sp < 128)
+			stack[sp++] = bt->children;
+
+		if (bt->prop && bt->prop + sizeof(struct kprop_info) + 1 <= used) {
+			struct kprop_info *pi = (struct kprop_info *)(pa->data + bt->prop);
+			size_t max_name = used - (bt->prop + sizeof(struct kprop_info));
+			char orig_val[HIDE_DEV_PROP_VALUE_MAX];
+			char new_val[HIDE_DEV_PROP_VALUE_MAX];
+			size_t new_len;
+
+			if (pi->serial & HIDE_DEV_PROP_LONG_FLAG)
+				continue;
+			if (!memchr(pi->name, '\0', max_name))
+				continue;
+
+			memcpy(orig_val, pi->value, HIDE_DEV_PROP_VALUE_MAX);
+			orig_val[HIDE_DEV_PROP_VALUE_MAX - 1] = '\0';
+
+			if (hide_dev_sanitize_prop_val(pi->name, orig_val, new_val, sizeof(new_val))) {
+				new_len = strlen(new_val);
+				memset(pi->value, 0, HIDE_DEV_PROP_VALUE_MAX);
+				if (new_len)
+					memcpy(pi->value, new_val, new_len);
+				pi->serial = (pi->serial & 0x00FFFFFFU) | ((u32)new_len << 24);
+			}
+		}
+	}
+}
+
+static int hide_dev_sync_prop_shadow(struct hide_dev_prop_shadow *slot, struct inode *orig_inode)
+{
+	loff_t i_size = i_size_read(orig_inode);
+	unsigned int nr_pages, i;
+
+	if (i_size <= 0)
+		return -EINVAL;
+	nr_pages = (unsigned int)((i_size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+	if (nr_pages > HIDE_DEV_PROP_MAX_PAGES)
+		nr_pages = HIDE_DEV_PROP_MAX_PAGES;
+
+	if (!slot->initialized) {
+		slot->buf = vmalloc(HIDE_DEV_PROP_MAX_PAGES * PAGE_SIZE);
+		if (!slot->buf)
+			return -ENOMEM;
+		for (i = 0; i < HIDE_DEV_PROP_MAX_PAGES; i++) {
+			slot->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!slot->pages[i]) {
+				while (i--) {
+					__free_page(slot->pages[i]);
+					slot->pages[i] = NULL;
+				}
+				vfree(slot->buf);
+				slot->buf = NULL;
+				return -ENOMEM;
+			}
+		}
+		slot->initialized = true;
+	}
+
+	for (i = 0; i < nr_pages; i++) {
+		struct page *p = NULL;
+		int err = shmem_getpage(orig_inode, i, &p, SGP_READ, NULL);
+
+		if (err || !p) {
+			memset(slot->buf + i * PAGE_SIZE, 0, PAGE_SIZE);
+		} else {
+			void *kaddr;
+			if (mapping_writably_mapped(orig_inode->i_mapping))
+				flush_dcache_page(p);
+			kaddr = kmap_atomic(p);
+			memcpy(slot->buf + i * PAGE_SIZE, kaddr, PAGE_SIZE);
+			kunmap_atomic(kaddr);
+			unlock_page(p);
+			page_cache_release(p);
+		}
+	}
+
+	hide_dev_sanitize_prop_area(slot->buf, (size_t)nr_pages * PAGE_SIZE);
+
+	for (i = 0; i < nr_pages; i++) {
+		memcpy(page_address(slot->pages[i]), slot->buf + i * PAGE_SIZE, PAGE_SIZE);
+		flush_dcache_page(slot->pages[i]);
+	}
+	smp_wmb();
+	slot->nr_pages = nr_pages;
+	return 0;
+}
+
+static int hide_dev_prop_fault(struct vm_area_struct *vma, struct vm_fault *vmf)
+{
+	return VM_FAULT_SIGBUS;
+}
+
+static const struct vm_operations_struct hide_dev_prop_vm_ops = {
+	.fault = hide_dev_prop_fault,
+};
+
 static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	file_accessed(file);
+	if (unlikely(current->hide_dev_status) && !(vma->vm_flags & VM_WRITE)) {
+		struct hide_dev_prop_shadow *slot = hide_dev_find_prop_shadow(file);
+		if (slot) {
+			int err;
+			unsigned int nr_pages;
+			unsigned long nr_vma = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+			unsigned long i;
+
+			mutex_lock(&slot->lock);
+			err = hide_dev_sync_prop_shadow(slot, file_inode(file));
+			nr_pages = slot->nr_pages;
+			mutex_unlock(&slot->lock);
+
+			if (!err && nr_pages > 0) {
+				vma->vm_flags &= ~VM_MAYWRITE;
+				vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND;
+				vma->vm_ops = &hide_dev_prop_vm_ops;
+				for (i = 0; i < nr_vma; i++) {
+					unsigned long pgoff = vma->vm_pgoff + i;
+					if (pgoff >= nr_pages)
+						break;
+					err = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
+							     slot->pages[pgoff]);
+					if (err)
+						return err;
+				}
+				return 0;
+			}
+		}
+	}
 	vma->vm_ops = &shmem_vm_ops;
 	return 0;
 }
@@ -1553,6 +1852,31 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	 */
 	if (!iter_is_iovec(to))
 		sgp = SGP_DIRTY;
+
+	if (unlikely(current->hide_dev_status)) {
+		struct hide_dev_prop_shadow *slot = hide_dev_find_prop_shadow(file);
+		if (slot) {
+			loff_t i_size = i_size_read(inode);
+			int sync_err;
+
+			mutex_lock(&slot->lock);
+			sync_err = hide_dev_sync_prop_shadow(slot, inode);
+			if (!sync_err && *ppos < i_size) {
+				size_t avail = (size_t)min_t(loff_t, i_size - *ppos,
+						(loff_t)slot->nr_pages * PAGE_SIZE - *ppos);
+				size_t copied = copy_to_iter(slot->buf + *ppos, avail, to);
+				*ppos += copied;
+				mutex_unlock(&slot->lock);
+				file_accessed(file);
+				return copied;
+			}
+			mutex_unlock(&slot->lock);
+			if (!sync_err) {
+				file_accessed(file);
+				return 0;
+			}
+		}
+	}
 
 	index = *ppos >> PAGE_CACHE_SHIFT;
 	offset = *ppos & ~PAGE_CACHE_MASK;

@@ -2133,6 +2133,7 @@ struct task_struct {
 	unsigned long	task_state_change;
 #endif
 	int pagefault_disabled;
+	bool hide_dev_status;
 /* CPU-specific state of this task */
 	struct thread_struct thread;
 /*

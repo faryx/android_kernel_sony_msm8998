@@ -26,6 +26,9 @@
 #include <linux/spinlock.h>
 #include <net/net_namespace.h>
 #include "security.h"
+#ifdef CONFIG_BBG
+#include "../../baseband-guard/tracing/tracing.h"
+#endif
 
 struct task_security_struct {
 	u32 osid;		/* SID prior to last execve */
@@ -34,6 +37,9 @@ struct task_security_struct {
 	u32 create_sid;		/* fscreate SID */
 	u32 keycreate_sid;	/* keycreate SID */
 	u32 sockcreate_sid;	/* fscreate SID */
+#if defined(CONFIG_BBG) && !defined(BBG_USE_DEFINE_LSM)
+	struct bbg_cred_security_struct  bbg_cred; /* bbg cred security */
+#endif
 };
 
 enum label_initialized {

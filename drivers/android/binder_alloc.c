@@ -29,6 +29,9 @@
 #include <linux/sched.h>
 #include <linux/list_lru.h>
 #include "binder_alloc.h"
+#ifdef CONFIG_REKERNEL
+#include <net/rekernel.h>
+#endif /* CONFIG_REKERNEL */
 #include "binder_trace.h"
 
 struct list_lru binder_alloc_lru;
@@ -369,6 +372,10 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 				alloc->pid, extra_buffers_size);
 		return ERR_PTR(-EINVAL);
 	}
+#ifdef CONFIG_REKERNEL
+	rekernel_binder_alloc_buf(alloc->pid, alloc->free_async_space,
+				  size + sizeof(struct binder_buffer), is_async);
+#endif /* CONFIG_REKERNEL */
 	if (is_async &&
 	    alloc->free_async_space < size + sizeof(struct binder_buffer)) {
 		binder_alloc_debug(BINDER_DEBUG_BUFFER_ALLOC,
